@@ -307,6 +307,8 @@ pub struct AiCompletion {
     phase: Option<Phase>,
     /// 状态栏 tooltip / 菜单里的细节：失败原因、补全次数等。
     detail: String,
+    /// 失败的一句话原因（「没有网络权限」「Key 无效」），菜单里只放得下这个。
+    reason: String,
     /// 最近一次查到的余额，例如 `CNY 42.00`（只有 DeepSeek 有）。
     balance: Option<String>,
     /// 本次会话补全成功的次数。
@@ -397,9 +399,12 @@ pub fn suggestion(response: &str) -> Option<String> {
 pub fn advice(status: Option<u16>, body: &str, label: &str, model: &str, err: Option<&Error>) -> String {
     if let Some(e) = err {
         return match e {
-            Error::Denied(cap) => format!(
-                "没有网络权限（{cap}）：打开 设置 › 插件 › AI 补全 › 查看权限，允许访问这个端点。"
-            ),
+            Error::Denied(perm) => {
+                let host = perm.split_once(':').map_or(perm.as_str(), |(_, host)| host);
+                format!(
+                    "没有访问 {host} 的权限：到 设置 › 插件 › AI 补全 › 查看权限，把 {host} 加进允许的主机。"
+                )
+            }
             Error::Cancelled => String::new(),
             Error::Failed(m) if m.contains("timed out") => format!("{label} 响应超时，稍后再试。"),
             Error::Failed(m) => format!("无法连接 {label}：{m}"),
@@ -418,6 +423,40 @@ pub fn advice(status: Option<u16>, body: &str, label: &str, model: &str, err: Op
         Some(code) => format!("HTTP {code}：{detail}"),
         None => detail,
     }
+}
+
+/// 失败的一句话原因：菜单只有一行的宽度，完整解释在 [`advice`] 里。
+pub(crate) fn reason_of(status: Option<u16>, err: Option<&Error>) -> &'static str {
+    if let Some(e) = err {
+        return match e {
+            Error::Denied(_) => "没有网络权限",
+            Error::Cancelled => "",
+            Error::Failed(m) if m.contains("timed out") => "响应超时",
+            Error::Failed(_) => "连不上服务商",
+            _ => "请求失败",
+        };
+    }
+    match status {
+        Some(401) => "Key 无效",
+        Some(402) => "余额不足",
+        Some(403) => "Key 被拒绝",
+        Some(404) => "端点不存在",
+        Some(422) => "模型不支持补全",
+        Some(429) => "被限流",
+        Some(500..=599) => "服务商忙",
+        _ => "请求失败",
+    }
+}
+
+/// 菜单里的 Header 只能占一行：压掉换行和多余空白，太长就截断。
+pub(crate) fn cap(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut out: String = line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn tail(s: &str, max: usize) -> &str {
@@ -453,7 +492,17 @@ impl AiCompletion {
             Phase::Ready => ("", format!("{} 就绪 · {}", b.label, b.model)),
             Phase::Working => ("…", format!("正在向 {} 请求补全", b.label)),
             Phase::Ok => ("✓", self.status_line(&c)),
-            Phase::Fail => ("✕", format!("未连接 · {}", self.detail)),
+            // tooltip 可以长一点：短原因 + 完整建议都放进去。
+            Phase::Fail => ("✕", format!("未连接（{}）｜{}", self.short(), self.detail)),
+        }
+    }
+
+    /// 菜单 / 状态栏能放下的那句原因。
+    fn short(&self) -> &str {
+        if self.reason.is_empty() {
+            "请求失败"
+        } else {
+            &self.reason
         }
     }
 
@@ -468,15 +517,15 @@ impl AiCompletion {
                 Some(bal) => format!("已连接 {} · 余额 {bal}", b.label),
                 None => format!("已连接 {}", b.label),
             },
-            Phase::Fail => format!("未连接 · {}", self.detail),
+            Phase::Fail => format!("未连接 · {}", self.short()),
         }
     }
 
     fn menu(&self, c: &Config) -> Vec<StatusMenuEntry> {
         let b = &c.backend;
         let mut menu = vec![
-            StatusMenuEntry::Header(format!("AI 补全 · {} / {}", b.label, b.model)),
-            StatusMenuEntry::Header(self.status_line(c)),
+            StatusMenuEntry::Header(cap(&format!("AI 补全 · {}", b.label), 48)),
+            StatusMenuEntry::Header(cap(&self.status_line(c), 48)),
             StatusMenuEntry::Separator,
         ];
         menu.extend(self.interfaces(c));
@@ -496,7 +545,7 @@ impl AiCompletion {
         let ready: Vec<Backend> =
             Kind::ALL.into_iter().map(Backend::of).filter(Backend::ready).collect();
         if ready.is_empty() {
-            return vec![StatusMenuEntry::Header("还没有可用的接口 · 到设置里填 Key".into())];
+            return vec![StatusMenuEntry::Header(cap("还没有可用的接口 · 到设置里填 Key", 48))];
         }
         let mut out = vec![StatusMenuEntry::Header("选用接口".into())];
         let mut current_ready = false;
@@ -508,10 +557,13 @@ impl AiCompletion {
             } else {
                 format!("{} · {}", b.label, b.model)
             };
-            out.push(action_arg(label, "select-provider", b.kind.id()));
+            out.push(action_arg(cap(&label, 40), "select-provider", b.kind.id()));
         }
         if !current_ready {
-            out.push(StatusMenuEntry::Header(format!("{} 还没配好，先选一个", c.backend.label)));
+            out.push(StatusMenuEntry::Header(cap(
+                &format!("{} 还没配好，先选一个", c.backend.label),
+                48,
+            )));
         }
         out
     }
@@ -549,6 +601,12 @@ impl AiCompletion {
         self.phase = Some(phase);
         self.detail = detail.to_owned();
         self.render();
+    }
+
+    /// 记一次失败：短原因上菜单，完整解释留给 tooltip 和「查看状态详情」。
+    fn fail(&mut self, status: Option<u16>, err: Option<&Error>, full: String) {
+        self.reason = reason_of(status, err).to_owned();
+        self.set_phase(Phase::Fail, full);
     }
 
     fn notice_once(&mut self, message: String) {
@@ -620,13 +678,13 @@ impl AiCompletion {
                     r.status,
                     text.chars().take(200).collect::<String>()
                 ));
-                self.set_phase(Phase::Fail, msg.clone());
+                self.fail(Some(r.status), None, msg.clone());
                 Some(msg)
             }
             Err(e) => {
                 let msg = advice(None, "", b.label, &b.model, Some(&e));
                 self.log_once(&format!("probe: {e}"));
-                self.set_phase(Phase::Fail, msg.clone());
+                self.fail(None, Some(&e), msg.clone());
                 Some(msg)
             }
         }
@@ -716,8 +774,15 @@ impl Plugin for AiCompletion {
                 } else {
                     format!("另有可用接口：{}", others.join("、"))
                 };
+                // 菜单里只放短原因，完整解释在这里给。
+                let why = match self.phase {
+                    Some(Phase::Fail | Phase::NoKey) if !self.detail.is_empty() => {
+                        format!("｜{}", self.detail)
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    "{}｜模型 {}｜端点 {}｜Key {key}｜余额 {balance}｜本次会话补全 {} 次｜{also}",
+                    "{}｜模型 {}｜端点 {}｜Key {key}｜余额 {balance}｜本次会话补全 {} 次｜{also}{why}",
                     self.status_line(&c),
                     b.model,
                     b.base,
@@ -796,14 +861,14 @@ impl Providers for AiCompletion {
                 let text = r.text();
                 self.log_once(&format!("HTTP {}: {}", r.status, text.chars().take(300).collect::<String>()));
                 let msg = advice(Some(r.status), &text, b.label, &b.model, None);
-                self.set_phase(Phase::Fail, msg.clone());
+                self.fail(Some(r.status), None, msg.clone());
                 self.notice_once(msg);
                 None
             }
             Err(e) => {
                 self.log_once(&format!("{e}"));
                 let msg = advice(None, "", b.label, &b.model, Some(&e));
-                self.set_phase(Phase::Fail, msg.clone());
+                self.fail(None, Some(&e), msg.clone());
                 self.notice_once(msg);
                 None
             }
@@ -1031,6 +1096,32 @@ mod tests {
             assert_eq!(Kind::from_id(kind.id()), kind);
         }
         assert_eq!(Kind::from_id("nonsense"), Kind::DeepSeek);
+    }
+
+    #[test]
+    fn failures_are_labelled_short_enough_for_the_menu() {
+        assert_eq!(reason_of(Some(401), None), "Key 无效");
+        assert_eq!(reason_of(Some(422), None), "模型不支持补全");
+        assert_eq!(reason_of(Some(503), None), "服务商忙");
+        assert_eq!(reason_of(Some(418), None), "请求失败");
+        assert_eq!(reason_of(None, Some(&Error::Denied("net:x.example".into()))), "没有网络权限");
+        assert_eq!(reason_of(None, Some(&Error::Failed("operation timed out".into()))), "响应超时");
+        for code in [400u16, 401, 402, 403, 404, 422, 429, 500] {
+            assert!(reason_of(Some(code), None).chars().count() <= 8, "{code}");
+        }
+    }
+
+    #[test]
+    fn menu_headers_stay_on_one_line() {
+        assert_eq!(cap("就绪 · DeepSeek / deepseek-chat", 48), "就绪 · DeepSeek / deepseek-chat");
+        // 换行和多余空白压掉。
+        assert_eq!(cap("没有网络权限\n（net:x）  ：到设置", 48), "没有网络权限 （net:x） ：到设置");
+        // 太长就截到 max（含那个省略号）。
+        let long = cap(&"超".repeat(100), 10);
+        assert_eq!(long.chars().count(), 10);
+        assert!(long.ends_with('…'));
+        // 中文按字符算，不劈开。
+        assert_eq!(cap("中文中文中文", 5), "中文中文…");
     }
 
     #[test]

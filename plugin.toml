@@ -1,6 +1,6 @@
 id = "ioi.deepseek-completion"
 name = "AI 补全"
-version = "0.4.0"
+version = "0.4.1"
 description = """
 在光标处生成内联补全（幽灵文本）。走各家自己的 FIM 接口：光标前的代码当前缀、光标后的当后缀，模型只补中间缺的那一段，不需要写提示词。
 
@@ -21,8 +21,10 @@ activation = ["on-startup-finished", "on-command:*"]
 
 [capabilities]
 required = ["storage", "net:api.deepseek.com", "net:dashscope.aliyuncs.com", "secrets"]
-# 自定义后端可能指向任何主机；第一次用「检查连接」时会问你要不要放行。
-optional = ["net:ask"]
+# 千问的专属业务空间（{WorkspaceId}.cn-beijing.maas.aliyuncs.com）、自定义端点，主机名是用户填的，
+# 事先声明不出来：用 net:setting:<设置键> 让 IDE 按设置里的值授权（设置 › 插件 › 查看权限）。
+# net:ask 留着兜底：第一次遇到没声明的主机时可以当场问一次。
+optional = ["net:ask", "net:setting:endpointQwen", "net:setting:endpointCustom"]
 
 [[contributes.providers]]
 kinds = ["inline-completion"]
