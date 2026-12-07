@@ -75,7 +75,50 @@ enum Kind {
     Custom,
 }
 
-/// 当前选中的后端，全部来自设置页。
+impl Kind {
+    /// 设置页 / 菜单参数里用的 id。
+    fn id(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::Qwen => "qwen",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn from_id(id: &str) -> Self {
+        match id {
+            "qwen" => Self::Qwen,
+            "custom" => Self::Custom,
+            _ => Self::DeepSeek,
+        }
+    }
+
+    /// 菜单里按这个顺序列。
+    const ALL: [Self; 3] = [Self::DeepSeek, Self::Qwen, Self::Custom];
+}
+
+/// 设置页里选的服务商，原样返回（可能是空串或旧值）。
+fn settings_provider() -> String {
+    host::setting_string("provider").unwrap_or_default().trim().to_owned()
+}
+
+/// 状态栏菜单里临时选的接口，只有设置页没被改过时才生效。
+///
+/// 存的是「选了谁 | 当时的设置值」：两边对不上，说明用户后来又动过设置页，
+/// 这次就以设置页为准（不需要订阅设置变更事件，读写 storage 就能判断）。
+pub(crate) fn pick_override(raw: Option<&str>, settings: &str) -> Option<Kind> {
+    let (kind, seen) = raw?.split_once('|')?;
+    (seen == settings).then(|| Kind::from_id(kind))
+}
+
+/// 当前生效的服务商：菜单里选的优先，否则听设置页的。
+fn effective_provider() -> Kind {
+    let settings = settings_provider();
+    let raw = storage::get("provider-override").ok().flatten();
+    pick_override(raw.as_deref(), &settings).unwrap_or_else(|| Kind::from_id(&settings))
+}
+
+/// 一个后端：端点、模型、Key、报文形态，全部来自设置页。
 struct Backend {
     kind: Kind,
     label: &'static str,
@@ -88,7 +131,13 @@ struct Backend {
 }
 
 impl Backend {
-    fn load() -> Self {
+    /// 当前生效的后端：状态栏菜单切过的优先，其次是设置页的选择；改过设置页就以它为准。
+    fn current() -> Self {
+        Self::of(effective_provider())
+    }
+
+    /// 某个后端自己的配置，与「当前选的是谁」无关，菜单要一个个问「你能不能用」。
+    fn of(kind: Kind) -> Self {
         let s = |key: &str, default: &str| {
             host::setting_string(key)
                 .map(|v| v.trim().to_owned())
@@ -96,16 +145,10 @@ impl Backend {
                 .unwrap_or_else(|| default.to_owned())
         };
         let b = |key: &str, default: bool| host::setting_bool(key).unwrap_or(default);
-        // 状态栏菜单可以在 DeepSeek / 千问之间快速切换，覆盖设置页的选择。
-        let chosen = storage::get("provider-override")
-            .ok()
-            .flatten()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| s("provider", "deepseek"));
 
-        match chosen.as_str() {
-            "qwen" => Self {
-                kind: Kind::Qwen,
+        match kind {
+            Kind::Qwen => Self {
+                kind,
                 label: "通义千问",
                 base: normalize_endpoint(&s("endpointQwen", QWEN_BASE)),
                 model: s("modelQwen", QWEN_MODEL),
@@ -113,8 +156,8 @@ impl Backend {
                 proto: Proto::FimTokens,
                 send_key: true,
             },
-            "custom" => Self {
-                kind: Kind::Custom,
+            Kind::Custom => Self {
+                kind,
                 label: "自定义",
                 base: normalize_endpoint(&s("endpointCustom", "")),
                 model: s("modelCustom", ""),
@@ -122,8 +165,8 @@ impl Backend {
                 proto: Proto::Fields,
                 send_key: b("customUseKey", false),
             },
-            _ => Self {
-                kind: Kind::DeepSeek,
+            Kind::DeepSeek => Self {
+                kind,
                 label: "DeepSeek",
                 base: DEEPSEEK_BASE.to_owned(),
                 model: s("modelDeepSeek", DEEPSEEK_MODEL),
@@ -132,6 +175,11 @@ impl Backend {
                 send_key: true,
             },
         }
+    }
+
+    /// 配置齐了、现在就能发请求。
+    fn ready(&self) -> bool {
+        self.usable() && self.key_ready()
     }
 
     /// 填了这个 Key 才能用（本地端点可以不要 Key）。
@@ -225,7 +273,7 @@ impl Config {
         // 设置页的开关关掉，或者状态栏菜单临时关掉，都算关。
         let toggled_off = storage::get("toggle").ok().flatten().as_deref() == Some("off");
         Self {
-            backend: Backend::load(),
+            backend: Backend::current(),
             max_tokens: n("maxTokens", DEFAULT_MAX_TOKENS as f64).clamp(16.0, 512.0) as u32,
             context: n("contextChars", DEFAULT_CONTEXT as f64).clamp(500.0, 8000.0) as usize,
             stop_blank: b("stopAtBlankLine", true),
@@ -386,12 +434,12 @@ fn head(s: &str, max: usize) -> &str {
 }
 
 fn action(label: &str, command: &str) -> StatusMenuEntry {
-    StatusMenuEntry::Action {
-        label: label.into(),
-        description: None,
-        command: command.into(),
-        argument: None,
-    }
+    StatusMenuEntry::action(label, command)
+}
+
+/// 带参数的菜单项：参数会原样传给命令的 `arg`。
+fn action_arg(label: impl Into<String>, command: &str, argument: &str) -> StatusMenuEntry {
+    StatusMenuEntry::action(label, command).with_argument(argument)
 }
 
 impl AiCompletion {
@@ -426,17 +474,46 @@ impl AiCompletion {
 
     fn menu(&self, c: &Config) -> Vec<StatusMenuEntry> {
         let b = &c.backend;
-        vec![
+        let mut menu = vec![
             StatusMenuEntry::Header(format!("AI 补全 · {} / {}", b.label, b.model)),
             StatusMenuEntry::Header(self.status_line(c)),
             StatusMenuEntry::Separator,
+        ];
+        menu.extend(self.interfaces(c));
+        menu.extend([
+            StatusMenuEntry::Separator,
             action(if c.enabled { "关闭补全" } else { "开启补全" }, "toggle"),
             action("检查连接与余额", "check"),
-            action("切换服务商（DeepSeek ⇄ 千问）", "switch-provider"),
             action("查看状态详情", "status"),
             StatusMenuEntry::Separator,
             action("打开设置…", "open-settings"),
-        ]
+        ]);
+        menu
+    }
+
+    /// 「选用接口」：只列现在真能用的（Key 填了、端点配了），选哪个就切哪个。
+    fn interfaces(&self, c: &Config) -> Vec<StatusMenuEntry> {
+        let ready: Vec<Backend> =
+            Kind::ALL.into_iter().map(Backend::of).filter(Backend::ready).collect();
+        if ready.is_empty() {
+            return vec![StatusMenuEntry::Header("还没有可用的接口 · 到设置里填 Key".into())];
+        }
+        let mut out = vec![StatusMenuEntry::Header("选用接口".into())];
+        let mut current_ready = false;
+        for b in ready {
+            let is_current = b.kind == c.backend.kind;
+            current_ready |= is_current;
+            let label = if is_current {
+                format!("✓ {} · {}", b.label, b.model)
+            } else {
+                format!("{} · {}", b.label, b.model)
+            };
+            out.push(action_arg(label, "select-provider", b.kind.id()));
+        }
+        if !current_ready {
+            out.push(StatusMenuEntry::Header(format!("{} 还没配好，先选一个", c.backend.label)));
+        }
+        out
     }
 
     /// 把当前状态推到状态栏（图标 + 文字 + tooltip + 菜单）。
@@ -456,6 +533,21 @@ impl AiCompletion {
         }
         self.phase = Some(phase);
         self.detail = detail;
+        self.render();
+    }
+
+    /// 按当前设置重算状态栏（改设置、切接口之后用），并且强制重画菜单。
+    fn refresh(&mut self) {
+        let c = Config::load();
+        let (phase, detail) = if !c.enabled {
+            (Phase::Off, "已关闭")
+        } else if !c.backend.usable() || !c.backend.key_ready() {
+            (Phase::NoKey, "没配好（Key 或端点）")
+        } else {
+            (Phase::Ready, "就绪")
+        };
+        self.phase = Some(phase);
+        self.detail = detail.to_owned();
         self.render();
     }
 
@@ -543,18 +635,8 @@ impl AiCompletion {
 
 impl Plugin for AiCompletion {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        self.refresh();
         let c = Config::load();
-        let phase = if !c.enabled {
-            Phase::Off
-        } else if !c.backend.usable() || !c.backend.key_ready() {
-            Phase::NoKey
-        } else {
-            Phase::Ready
-        };
-        self.phase = Some(phase);
-        self.detail = String::new();
-        self.render();
-
         // 启动后自动探一次连接：不在这里直接发请求，免得拖慢第一次补全。
         if c.auto_check && c.enabled && c.backend.usable() && c.backend.key_ready() {
             let _ = host::schedule(PROBE_TIMER, 1200);
@@ -564,44 +646,52 @@ impl Plugin for AiCompletion {
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
         for event in events {
-            if let Event::Timer(id) = event {
-                if id == PROBE_TIMER {
+            match event {
+                Event::Timer(id) if id == PROBE_TIMER => {
                     self.probe();
                 }
+                // 用户动了设置页：菜单里那个临时选择作废，一切以设置页为准。
+                Event::Other { kind, .. } if kind == "settings-changed" => {
+                    let _ = storage::delete("provider-override");
+                    self.balance = None;
+                    self.last_notice = None;
+                    self.refresh();
+                }
+                _ => {}
             }
         }
     }
 
     fn run_command(&mut self, id: &str, _ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-        let _ = arg;
         let message = match id {
             "toggle" => {
                 let off = storage::get("toggle").ok().flatten().as_deref() == Some("off");
                 storage::set("toggle", if off { "on" } else { "off" })?;
-                let enabled = Config::load().enabled;
-                if enabled {
-                    self.set_phase(Phase::Ready, "就绪");
+                self.refresh();
+                if Config::load().enabled {
                     "已开启 AI 补全。".to_owned()
                 } else {
-                    self.set_phase(Phase::Off, "已关闭");
                     "已关闭 AI 补全。".to_owned()
                 }
             }
             "check" => self.probe().unwrap_or_else(|| "检查失败。".into()),
-            "switch-provider" => {
-                let current = Config::load().backend.kind;
-                let next = if current == Kind::Qwen { "deepseek" } else { "qwen" };
-                storage::set("provider-override", next)?;
+            "select-provider" => {
+                let Some(arg) = arg.map(str::trim).filter(|a| !a.is_empty()) else {
+                    return Ok(Some("在状态栏图标点开菜单，选一个接口。".into()));
+                };
+                let b = Backend::of(Kind::from_id(arg));
+                if !b.ready() {
+                    return Ok(Some(format!("{} 还没配好（Key 或端点），到设置里补上。", b.label)));
+                }
+                // 记下「选了谁 | 当时设置页的值」：以后设置页一变，这条选择自动作废。
+                storage::set(
+                    "provider-override",
+                    &format!("{}|{}", b.kind.id(), settings_provider()),
+                )?;
                 self.balance = None;
                 self.last_notice = None;
-                let c = Config::load();
-                self.set_phase(Phase::Ready, "就绪");
-                let hint = if c.backend.key_ready() {
-                    String::new()
-                } else {
-                    format!("（还没填 {} 的 Key）", c.backend.label)
-                };
-                format!("已切换到 {}（{}）{hint}。", c.backend.label, c.backend.model)
+                self.refresh();
+                format!("已切换到 {}（{}）。", b.label, b.model)
             }
             "status" => {
                 let c = Config::load();
@@ -614,14 +704,27 @@ impl Plugin for AiCompletion {
                     "未填写".to_owned()
                 };
                 let balance = self.balance.as_deref().unwrap_or("未知（点「检查连接与余额」）");
+                let others: Vec<&str> = Kind::ALL
+                    .into_iter()
+                    .filter(|k| *k != b.kind)
+                    .map(Backend::of)
+                    .filter(Backend::ready)
+                    .map(|o| o.label)
+                    .collect();
+                let also = if others.is_empty() {
+                    "无其他可用接口".to_owned()
+                } else {
+                    format!("另有可用接口：{}", others.join("、"))
+                };
                 format!(
-                    "{}｜模型 {}｜端点 {}｜Key {key}｜余额 {balance}｜本次会话补全 {} 次",
+                    "{}｜模型 {}｜端点 {}｜Key {key}｜余额 {balance}｜本次会话补全 {} 次｜{also}",
                     self.status_line(&c),
                     b.model,
                     b.base,
                     self.calls
                 )
             }
+
             "open-settings" => {
                 host::open_settings(None)?;
                 return Ok(None);
@@ -908,6 +1011,26 @@ mod tests {
         assert!(timeout.contains("超时"), "{timeout}");
         // 被取消不提示。
         assert!(advice(None, "", "e", "m", Some(&Error::Cancelled)).is_empty());
+    }
+
+    #[test]
+    fn a_menu_pick_expires_when_the_settings_page_changes() {
+        assert_eq!(pick_override(Some("qwen|deepseek"), "deepseek"), Some(Kind::Qwen));
+        assert_eq!(pick_override(Some("custom|"), ""), Some(Kind::Custom));
+        // 设置页后来改过：菜单里那次选择作废，以设置页为准。
+        assert_eq!(pick_override(Some("qwen|deepseek"), "custom"), None);
+        assert_eq!(pick_override(Some("garbage"), "deepseek"), None);
+        assert_eq!(pick_override(Some("|"), ""), Some(Kind::DeepSeek));
+        assert_eq!(pick_override(Some("|"), "deepseek"), None, "快照对不上就不算数");
+        assert_eq!(pick_override(None, "deepseek"), None);
+    }
+
+    #[test]
+    fn every_kind_has_a_stable_id() {
+        for kind in Kind::ALL {
+            assert_eq!(Kind::from_id(kind.id()), kind);
+        }
+        assert_eq!(Kind::from_id("nonsense"), Kind::DeepSeek);
     }
 
     #[test]
