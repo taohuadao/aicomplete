@@ -1,0 +1,73 @@
+{
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "title": "启用内联补全",
+      "description": "关掉后不再发请求。状态栏菜单和 Ctrl+Alt+D 也能临时切换。",
+      "default": true
+    },
+    "model": {
+      "type": "string",
+      "title": "模型",
+      "presentation": "radio",
+      "enum": ["deepseek-chat", "deepseek-reasoner"],
+      "enumOptions": [
+        {
+          "value": "deepseek-chat",
+          "label": "deepseek-chat",
+          "description": "推荐。延迟低，FIM 补全用它就够了。"
+        },
+        {
+          "value": "deepseek-reasoner",
+          "label": "deepseek-reasoner",
+          "description": "带推理，慢很多，补全场景基本用不上。"
+        }
+      ],
+      "default": "deepseek-chat"
+    },
+    "endpoint": {
+      "type": "string",
+      "title": "FIM 端点",
+      "description": "默认 https://api.deepseek.com/beta。也可以填任意 OpenAI 兼容的 /v1/completions（本地 vLLM、Ollama），此时不会带 Key。",
+      "default": "https://api.deepseek.com/beta"
+    },
+    "maxTokens": {
+      "type": "integer",
+      "title": "单次生成上限（token）",
+      "description": "越大越容易一次补一长段，但也更容易跑偏。",
+      "presentation": "slider",
+      "minimum": 16,
+      "maximum": 512,
+      "step": 16,
+      "default": 128
+    },
+    "contextChars": {
+      "type": "integer",
+      "title": "光标前上下文（字符）",
+      "description": "光标前送给模型的代码量，光标后固定取它的三分之一。",
+      "presentation": "slider",
+      "minimum": 500,
+      "maximum": 8000,
+      "step": 250,
+      "default": 4000
+    },
+    "stopAtBlankLine": {
+      "type": "boolean",
+      "title": "遇到空行停止",
+      "description": "开启后补全最多跨一个换行，不会一次吐出一整个函数。",
+      "default": true
+    },
+    "skipPlainText": {
+      "type": "boolean",
+      "title": "跳过纯文本与 Markdown",
+      "description": "这些文件里补全多是噪音，默认不请求，省额度。",
+      "default": true
+    },
+    "autoCheck": {
+      "type": "boolean",
+      "title": "启动时检查连接",
+      "description": "IDE 启动后自动查一次余额，状态栏据此显示连接情况。",
+      "default": true
+    }
+  }
+}

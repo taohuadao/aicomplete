@@ -1,8 +1,10 @@
 id = "ioi.deepseek-completion"
 name = "DeepSeek 补全"
-version = "0.1.0"
+version = "0.2.0"
 description = """
 用 DeepSeek 的 FIM 接口（`/beta/completions`）在光标处生成内联补全：光标前的代码作为 `prompt`，光标后的作为 `suffix`，模型只补中间缺的那一段，不需要写提示词。
+
+状态栏有一个图标兼控制面板：补全中是「…」、成功是「✓」、失败是「✕」、关闭是「off」；点开可以开关补全、检查连接与余额、打开设置。
 
 - 只在行尾或光标后只剩闭合符号时请求，不在标识符中间乱猜。
 - 用户继续输入时请求立即取消，不浪费额度。
@@ -11,9 +13,9 @@ description = """
 authors = ["ioi"]
 license = "MIT"
 categories = ["ai", "tools"]
-engines.openidea = "^1.0"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*"]
+activation = ["on-startup-finished", "on-command:*"]
 
 [capabilities]
 required = ["storage", "net:api.deepseek.com", "secrets"]
@@ -21,6 +23,16 @@ required = ["storage", "net:api.deepseek.com", "secrets"]
 [[contributes.providers]]
 kinds = ["inline-completion"]
 languages = ["*"]
+
+[contributes.settings]
+schema = "settings.schema.json"
+
+[[contributes.statusBar]]
+id = "status"
+icon = "icons/status.svg"
+tooltip = "DeepSeek 补全"
+align = "right"
+priority = 90
 
 [[contributes.secrets]]
 name = "api-key"
@@ -38,21 +50,16 @@ key = "Ctrl+Alt+D"
 mac = "Meta+Alt+D"
 
 [[contributes.commands]]
+id = "check"
+title = "DeepSeek 补全：检查连接与余额"
+category = "DeepSeek 补全"
+
+[[contributes.commands]]
 id = "status"
-title = "DeepSeek 补全：查看状态"
+title = "DeepSeek 补全：查看状态详情"
 category = "DeepSeek 补全"
 
 [[contributes.commands]]
-id = "set-model"
-title = "DeepSeek 补全：设置模型"
-category = "DeepSeek 补全"
-
-[[contributes.commands]]
-id = "set-endpoint"
-title = "DeepSeek 补全：设置端点 URL"
-category = "DeepSeek 补全"
-
-[[contributes.commands]]
-id = "reset"
-title = "DeepSeek 补全：恢复默认设置"
+id = "open-settings"
+title = "DeepSeek 补全：打开设置"
 category = "DeepSeek 补全"
