@@ -1,19 +1,23 @@
-//! DeepSeek 内联补全插件（OpenIDEA）
+//! AI 内联补全插件（OpenIDEA）：DeepSeek / 通义千问 / 任意 OpenAI 兼容后端。
 //!
-//! 用 DeepSeek 的 FIM（fill-in-the-middle）接口 `/beta/completions` 在光标处
-//! 生成幽灵文本：`prompt` 是光标前的内容，`suffix` 是光标后的内容，模型直接
-//! 续写中间那一段，不需要任何提示词工程。
+//! 补全走各家自己的「前缀 + 后缀 → 中间那段」接口，也就是 FIM：
+//!
+//! | 服务商 | 端点 | prompt 形态 | 返回 |
+//! | --- | --- | --- | --- |
+//! | DeepSeek | `POST /beta/completions` | `prompt` 与 `suffix` 两个字段 | `choices[0].text` |
+//! | 通义千问（百炼） | `POST /compatible-mode/v1/completions` | 拼成 `<\|fim_prefix\|>…<\|fim_suffix\|>…<\|fim_middle\|>` | `choices[0].text` |
+//! | 自定义（vLLM / Ollama / OpenAI） | `POST {base}/completions` | `prompt` 与 `suffix` 两个字段 | `choices[0].text` |
 //!
 //! 状态栏那一项同时是仪表盘和控制面板：
 //! - 平时只显示图标，补全进行中是「…」，刚成功是「✓」，失败是「✕」，关闭是「off」；
 //! - 点开是菜单：开关、检查连接与余额、看详情、打开设置；
-//! - tooltip 里写着当前模型、连接情况和失败原因。
+//! - tooltip 里写着当前服务商、模型、连接情况和失败原因。
 //!
 //! 其他要点：
 //! - 只在「值得补」的位置发请求（行尾、或光标后只剩闭合符号），避免在标识符
 //!   中间乱猜。
-//! - API Key 由 IDE 存钥匙串，插件只写 `{{secret:api-key}}` 占位符，代码里
-//!   永远看不到明文；并且只在 endpoint 确实是 api.deepseek.com 时才带 key。
+//! - Key 由 IDE 存钥匙串，插件只写 `{{secret:…}}` 占位符，代码里永远看不到明文；
+//!   并且只在确认过的主机上才带 Key。
 //! - 用户继续输入时 IDE 会取消请求（`Error::Cancelled`），这种情况静默处理。
 
 use openidea_plugin::host::{self, storage};
@@ -25,10 +29,15 @@ use openidea_plugin::{
 };
 use serde_json::{Value, json};
 
-/// DeepSeek 的 FIM 端点（正式接口在 `/beta` 下）。
-const DEFAULT_ENDPOINT: &str = "https://api.deepseek.com/beta";
-const DEFAULT_MODEL: &str = "deepseek-chat";
-const SECRET: &str = "api-key";
+const DEEPSEEK_BASE: &str = "https://api.deepseek.com/beta";
+const DEEPSEEK_MODEL: &str = "deepseek-chat";
+const QWEN_BASE: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+const QWEN_MODEL: &str = "qwen2.5-coder-32b-instruct";
+
+const DEEPSEEK_SECRET: &str = "deepseek-key";
+const QWEN_SECRET: &str = "qwen-key";
+const CUSTOM_SECRET: &str = "custom-key";
+
 /// 状态栏项的 id，必须与 plugin.toml 里 `[[contributes.statusBar]]` 一致。
 const STATUS_ID: &str = "status";
 /// `host::schedule` 用的定时器 id（启动后延迟探测连接）。
@@ -41,44 +50,166 @@ const MAX_INSERT_CHARS: usize = 600;
 const TIMEOUT_MS: u32 = 8000;
 /// 光标后仍是这些字符时才算「行尾」，可以补全。
 const TRAILING_OK: &str = ")]}>;,'\"` \t";
+/// Qwen 的 FIM 特殊 token，出现在补全结果里就必须截断。
+const FIM_MARKERS: [&str; 5] = [
+    "<|fim_pad|>",
+    "<|endoftext|>",
+    "<|fim_middle|>",
+    "<|fim_prefix|>",
+    "<|fim_suffix|>",
+];
 
-/// 状态栏的六种表情。
+/// 各家 FIM 的报文形态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    /// 关掉了。
-    Off,
-    /// 还没填 API Key。
-    NoKey,
-    /// 就绪，等着下一次输入。
-    Ready,
-    /// 正在等 DeepSeek 回话。
-    Working,
-    /// 最近一次请求成功（或连接检查成功）。
-    Ok,
-    /// 最近一次失败，`detail` 里是原因。
-    Fail,
+enum Proto {
+    /// `prompt` / `suffix` 两个字段分开传：DeepSeek、OpenAI、vLLM、Ollama。
+    Fields,
+    /// 拼成一个带特殊 token 的 prompt：通义千问（百炼）。
+    FimTokens,
 }
 
-#[derive(Default)]
-pub struct DeepSeekCompletion {
-    /// 当前状态；`None` 表示还没渲染过。
-    phase: Option<Phase>,
-    /// 状态栏 tooltip / 菜单里的细节：失败原因、补全次数等。
-    detail: String,
-    /// 最近一次查到的余额，例如 `CNY 42.00`。
-    balance: Option<String>,
-    /// 本次会话补全成功的次数。
-    calls: u32,
-    /// 上一次失败的原因，避免每个键都写一行日志。
-    last_error: Option<String>,
-    /// 上一次给用户看的提示，避免反复弹气泡。
-    last_notice: Option<String>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    DeepSeek,
+    Qwen,
+    Custom,
 }
 
-/// 运行期配置，全部来自设置页（`settings.schema.json`）。
-pub(crate) struct Config {
-    endpoint: String,
+/// 当前选中的后端，全部来自设置页。
+struct Backend {
+    kind: Kind,
+    label: &'static str,
+    base: String,
     model: String,
+    secret: &'static str,
+    proto: Proto,
+    /// 是否往这个端点发送 Key。
+    send_key: bool,
+}
+
+impl Backend {
+    fn load() -> Self {
+        let s = |key: &str, default: &str| {
+            host::setting_string(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_owned())
+        };
+        let b = |key: &str, default: bool| host::setting_bool(key).unwrap_or(default);
+        // 状态栏菜单可以在 DeepSeek / 千问之间快速切换，覆盖设置页的选择。
+        let chosen = storage::get("provider-override")
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| s("provider", "deepseek"));
+
+        match chosen.as_str() {
+            "qwen" => Self {
+                kind: Kind::Qwen,
+                label: "通义千问",
+                base: normalize_endpoint(&s("endpointQwen", QWEN_BASE)),
+                model: s("modelQwen", QWEN_MODEL),
+                secret: QWEN_SECRET,
+                proto: Proto::FimTokens,
+                send_key: true,
+            },
+            "custom" => Self {
+                kind: Kind::Custom,
+                label: "自定义",
+                base: normalize_endpoint(&s("endpointCustom", "")),
+                model: s("modelCustom", ""),
+                secret: CUSTOM_SECRET,
+                proto: Proto::Fields,
+                send_key: b("customUseKey", false),
+            },
+            _ => Self {
+                kind: Kind::DeepSeek,
+                label: "DeepSeek",
+                base: DEEPSEEK_BASE.to_owned(),
+                model: s("modelDeepSeek", DEEPSEEK_MODEL),
+                secret: DEEPSEEK_SECRET,
+                proto: Proto::Fields,
+                send_key: true,
+            },
+        }
+    }
+
+    /// 填了这个 Key 才能用（本地端点可以不要 Key）。
+    fn needs_key(&self) -> bool {
+        self.send_key
+    }
+
+    fn key_ready(&self) -> bool {
+        !self.needs_key() || host::secret_is_set(self.secret)
+    }
+
+    fn usable(&self) -> bool {
+        self.base.starts_with("http://") || self.base.starts_with("https://")
+    }
+
+    fn completion_url(&self) -> String {
+        format!("{}/completions", self.base.trim_end_matches('/'))
+    }
+
+    /// 组装一次 FIM 请求的 (url, body)。
+    fn request(&self, prefix: &str, suffix: &str, c: &Config) -> (String, String) {
+        let mut stop: Vec<&str> = Vec::new();
+        if c.stop_blank {
+            stop.push("\n\n");
+        }
+        if self.proto == Proto::FimTokens {
+            // 千问自己用这些 token 收尾，漏了会把模板也补出来。
+            stop.extend_from_slice(&["<|fim_pad|>", "<|endoftext|>", "<|fim_middle|>"]);
+        }
+
+        let mut body = match self.proto {
+            Proto::Fields => json!({
+                "model": self.model,
+                "prompt": prefix,
+                "suffix": suffix,
+                "max_tokens": c.max_tokens,
+                "temperature": 0,
+            }),
+            Proto::FimTokens => json!({
+                "model": self.model,
+                "prompt": format!("<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>"),
+                "max_tokens": c.max_tokens,
+                "temperature": 0,
+            }),
+        };
+        if !stop.is_empty() {
+            body["stop"] = json!(stop);
+        }
+        (self.completion_url(), body.to_string())
+    }
+
+    /// 探活：DeepSeek 查余额（免费），千问发一个 1 token 的补全，自定义查 /models。
+    fn probe_request(&self) -> (String, String, Option<String>) {
+        match self.kind {
+            Kind::DeepSeek => ("GET".into(), "https://api.deepseek.com/user/balance".into(), None),
+            Kind::Qwen => (
+                "POST".into(),
+                self.completion_url(),
+                Some(
+                    json!({
+                        "model": self.model,
+                        "prompt": "<|fim_prefix|>\n<|fim_suffix|><|fim_middle|>",
+                        "max_tokens": 1,
+                    })
+                    .to_string(),
+                ),
+            ),
+            Kind::Custom => {
+                let base = self.base.trim_end_matches('/').trim_end_matches("/completions");
+                ("GET".into(), format!("{base}/models"), None)
+            }
+        }
+    }
+}
+
+/// 运行期配置。
+pub(crate) struct Config {
+    backend: Backend,
     max_tokens: u32,
     context: usize,
     stop_blank: bool,
@@ -89,20 +220,12 @@ pub(crate) struct Config {
 
 impl Config {
     fn load() -> Self {
-        let s = |key: &str, default: &str| {
-            host::setting_string(key)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| default.to_owned())
-        };
         let n = |key: &str, default: f64| host::setting_number(key).unwrap_or(default);
         let b = |key: &str, default: bool| host::setting_bool(key).unwrap_or(default);
-
         // 设置页的开关关掉，或者状态栏菜单临时关掉，都算关。
         let toggled_off = storage::get("toggle").ok().flatten().as_deref() == Some("off");
         Self {
-            endpoint: normalize_endpoint(&s("endpoint", DEFAULT_ENDPOINT)),
-            model: s("model", DEFAULT_MODEL),
+            backend: Backend::load(),
             max_tokens: n("maxTokens", DEFAULT_MAX_TOKENS as f64).clamp(16.0, 512.0) as u32,
             context: n("contextChars", DEFAULT_CONTEXT as f64).clamp(500.0, 8000.0) as usize,
             stop_blank: b("stopAtBlankLine", true),
@@ -113,36 +236,62 @@ impl Config {
     }
 }
 
-/// 把用户填的各种写法收拾成 FIM 端点：
-/// `https://api.deepseek.com` → `https://api.deepseek.com/beta`。
+/// 状态栏的六种表情。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// 关掉了。
+    Off,
+    /// 还没填 Key / 端点没配。
+    NoKey,
+    /// 就绪，等着下一次输入。
+    Ready,
+    /// 正在等服务商回话。
+    Working,
+    /// 最近一次请求成功（或连接检查成功）。
+    Ok,
+    /// 最近一次失败，`detail` 里是原因。
+    Fail,
+}
+
+#[derive(Default)]
+pub struct AiCompletion {
+    /// 当前状态；`None` 表示还没渲染过。
+    phase: Option<Phase>,
+    /// 状态栏 tooltip / 菜单里的细节：失败原因、补全次数等。
+    detail: String,
+    /// 最近一次查到的余额，例如 `CNY 42.00`（只有 DeepSeek 有）。
+    balance: Option<String>,
+    /// 本次会话补全成功的次数。
+    calls: u32,
+    /// 上一次失败的原因，避免每个键都写一行日志。
+    last_error: Option<String>,
+    /// 上一次给用户看的提示，避免反复弹气泡。
+    last_notice: Option<String>,
+}
+
+/// 去掉尾斜杠和多余的 `/completions`，别的一概不动。
 pub fn normalize_endpoint(raw: &str) -> String {
     let url = raw.trim().trim_end_matches('/');
-    let url = url.strip_suffix("/completions").unwrap_or(url);
-    let url = url.trim_end_matches('/');
-    // DeepSeek 的 FIM 只在 /beta 下；用户填了裸域名或 /v1 就自动纠正。
-    if url == "https://api.deepseek.com" || url == "https://api.deepseek.com/v1" {
-        return "https://api.deepseek.com/beta".to_owned();
-    }
-    url.to_owned()
+    url.strip_suffix("/completions").unwrap_or(url).trim_end_matches('/').to_owned()
 }
 
-/// 只有确实连 api.deepseek.com 时才允许带 key，避免被相似域名骗走。
-pub fn is_deepseek(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("https://") else {
-        return false;
-    };
+/// 只对确认过的主机发 Key，避免被相似域名骗走。
+pub(crate) fn host_is_trusted(url: &str, kind: Kind) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or(authority);
+        return match kind {
+            Kind::DeepSeek => host == "api.deepseek.com",
+            Kind::Qwen => host == "dashscope.aliyuncs.com" || host.ends_with(".aliyuncs.com"),
+            Kind::Custom => true,
+        };
+    }
+    let Some(rest) = url.strip_prefix("http://") else { return false };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    matches!(authority, "api.deepseek.com" | "api.deepseek.com:443")
-}
-
-/// 查余额的地址：DeepSeek 用 `/user/balance`，别家后端退化成 `/models`。
-pub fn probe_url(endpoint: &str) -> String {
-    if is_deepseek(endpoint) {
-        return "https://api.deepseek.com/user/balance".into();
-    }
-    let base = endpoint.trim_end_matches('/');
-    let base = base.strip_suffix("/beta").unwrap_or(base);
-    format!("{base}/models")
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    // 明文 HTTP 只对回环地址放行；自定义端点的 Key 由用户自己决定要不要发。
+    matches!(host, "localhost" | "127.0.0.1" | "::1") && kind == Kind::Custom
 }
 
 /// 从 `/user/balance` 的响应里取「币种 余额」。
@@ -163,14 +312,19 @@ pub fn clean(text: &str) -> String {
         let body = rest.split_once('\n').map_or("", |(_, b)| b);
         out = body.trim_end().trim_end_matches("```").trim_end().to_owned();
     }
+    // 千问可能把模板剩下的特殊 token 也吐出来。
+    if let Some(idx) = FIM_MARKERS.iter().filter_map(|m| out.find(m)).min() {
+        out.truncate(idx);
+        out = out.trim_end().to_owned();
+    }
     if out.chars().count() > MAX_INSERT_CHARS {
         out = out.chars().take(MAX_INSERT_CHARS).collect();
     }
     out
 }
 
-/// 组装 `/beta/completions` 的请求体；不在可补全位置时返回 `None`。
-pub(crate) fn request_body(doc: &Document, at: Position, c: &Config) -> Option<String> {
+/// 组装 FIM 请求；不在可补全位置时返回 `None`。
+pub(crate) fn request_body(doc: &Document, at: Position, c: &Config) -> Option<(String, String)> {
     let at = offset(&doc.text, at)?;
     let (before, after) = doc.text.split_at(at);
 
@@ -180,20 +334,10 @@ pub(crate) fn request_body(doc: &Document, at: Position, c: &Config) -> Option<S
         return None;
     }
 
-    let mut body = json!({
-        "model": c.model,
-        "prompt": tail(before, c.context),
-        "suffix": head(after, (c.context / 3).max(200)),
-        "max_tokens": c.max_tokens,
-        "temperature": 0,
-    });
-    if c.stop_blank {
-        body["stop"] = json!(["\n\n"]);
-    }
-    Some(body.to_string())
+    Some(c.backend.request(tail(before, c.context), head(after, (c.context / 3).max(200)), c))
 }
 
-/// 从 FIM 响应里取出 `choices[0].text`。
+/// 从 completions 响应里取出 `choices[0].text`。
 pub fn suggestion(response: &str) -> Option<String> {
     let v: Value = serde_json::from_str(response).ok()?;
     let text = v.get("choices")?.get(0)?.get("text")?.as_str()?;
@@ -202,25 +346,27 @@ pub fn suggestion(response: &str) -> Option<String> {
 }
 
 /// 请求失败时告诉用户「为什么 + 怎么办」。
-pub fn advice(status: Option<u16>, body: &str, endpoint: &str, model: &str, err: Option<&Error>) -> String {
+pub fn advice(status: Option<u16>, body: &str, label: &str, model: &str, err: Option<&Error>) -> String {
     if let Some(e) = err {
         return match e {
             Error::Denied(cap) => format!(
-                "没有网络权限（{cap}）：打开 设置 › 插件 › DeepSeek 补全 › 查看权限，允许访问 {endpoint}。"
+                "没有网络权限（{cap}）：打开 设置 › 插件 › AI 补全 › 查看权限，允许访问这个端点。"
             ),
             Error::Cancelled => String::new(),
-            Error::Failed(m) if m.contains("timed out") => format!("{endpoint} 响应超时，稍后再试。"),
-            Error::Failed(m) => format!("无法连接 {endpoint}：{m}"),
+            Error::Failed(m) if m.contains("timed out") => format!("{label} 响应超时，稍后再试。"),
+            Error::Failed(m) => format!("无法连接 {label}：{m}"),
             other => format!("请求失败：{other}"),
         };
     }
     let detail = body.chars().take(180).collect::<String>();
     match status {
-        Some(401) => "API Key 无效。到 设置 › 插件 › DeepSeek 补全 重新填 sk- 开头的 Key。".into(),
-        Some(402) => "DeepSeek 账户余额不足，充值后再试。".into(),
-        Some(422) => format!("请求被拒绝（模型 {model} 可能不支持 FIM 补全）：{detail}"),
+        Some(401) => format!("{label} 的 API Key 无效，或没填。到 设置 › 插件 › AI 补全 重新填。"),
+        Some(402) => format!("{label} 账户余额不足，充值后再试。"),
+        Some(403) => format!("{label} 拒绝了这个 Key（403，可能是权限或地域不对）。{detail}"),
+        Some(404) => format!("端点不存在（404）。检查端点地址，或换一个模型：{detail}"),
+        Some(422) => format!("请求被拒绝（模型 {model} 可能不支持这种补全接口）：{detail}"),
         Some(429) => "请求太频繁被限流，停一下再输入。".into(),
-        Some(500 | 502 | 503) => "DeepSeek 服务器繁忙，稍后再试。".into(),
+        Some(500 | 502 | 503) => format!("{label} 服务器繁忙，稍后再试。"),
         Some(code) => format!("HTTP {code}：{detail}"),
         None => detail,
     }
@@ -248,41 +394,45 @@ fn action(label: &str, command: &str) -> StatusMenuEntry {
     }
 }
 
-impl DeepSeekCompletion {
+impl AiCompletion {
     /// 状态栏上那个表情。
     fn face(&self) -> (&'static str, String) {
         let c = Config::load();
+        let b = &c.backend;
         match self.phase.unwrap_or(Phase::Ready) {
-            Phase::Off => ("off", "DeepSeek 补全已关闭".into()),
-            Phase::NoKey => ("!", "还没填 DeepSeek API Key".into()),
-            Phase::Ready => ("", format!("DeepSeek 补全就绪 · {}", c.model)),
-            Phase::Working => ("…", "正在向 DeepSeek 请求补全".into()),
+            Phase::Off => ("off", "AI 补全已关闭".into()),
+            Phase::NoKey => ("!", format!("{} 还没配好（Key 或端点）", b.label)),
+            Phase::Ready => ("", format!("{} 就绪 · {}", b.label, b.model)),
+            Phase::Working => ("…", format!("正在向 {} 请求补全", b.label)),
             Phase::Ok => ("✓", self.status_line(&c)),
             Phase::Fail => ("✕", format!("未连接 · {}", self.detail)),
         }
     }
 
     fn status_line(&self, c: &Config) -> String {
+        let b = &c.backend;
         match self.phase.unwrap_or(Phase::Ready) {
             Phase::Off => "状态：已关闭".into(),
-            Phase::NoKey => "状态：未填 API Key".into(),
-            Phase::Ready => format!("就绪 · {}", c.model),
-            Phase::Working => "状态：正在请求…".into(),
+            Phase::NoKey => "状态：没配好（Key 或端点）".into(),
+            Phase::Ready => format!("就绪 · {} / {}", b.label, b.model),
+            Phase::Working => format!("状态：正在请求 {}…", b.label),
             Phase::Ok => match &self.balance {
-                Some(b) => format!("已连接 · 余额 {b}"),
-                None => "已连接 DeepSeek".into(),
+                Some(bal) => format!("已连接 {} · 余额 {bal}", b.label),
+                None => format!("已连接 {}", b.label),
             },
             Phase::Fail => format!("未连接 · {}", self.detail),
         }
     }
 
     fn menu(&self, c: &Config) -> Vec<StatusMenuEntry> {
+        let b = &c.backend;
         vec![
-            StatusMenuEntry::Header(format!("DeepSeek 补全 · {}", c.model)),
+            StatusMenuEntry::Header(format!("AI 补全 · {} / {}", b.label, b.model)),
             StatusMenuEntry::Header(self.status_line(c)),
             StatusMenuEntry::Separator,
             action(if c.enabled { "关闭补全" } else { "开启补全" }, "toggle"),
             action("检查连接与余额", "check"),
+            action("切换服务商（DeepSeek ⇄ 千问）", "switch-provider"),
             action("查看状态详情", "status"),
             StatusMenuEntry::Separator,
             action("打开设置…", "open-settings"),
@@ -313,7 +463,7 @@ impl DeepSeekCompletion {
         if message.is_empty() || self.last_notice.as_ref() == Some(&message) {
             return;
         }
-        host::notify(NotificationLevel::Warning, "DeepSeek 补全", &message);
+        host::notify(NotificationLevel::Warning, "AI 补全", &message);
         self.last_notice = Some(message);
     }
 
@@ -324,42 +474,55 @@ impl DeepSeekCompletion {
         }
     }
 
-    /// 查一次连接（顺带拿余额），返回给用户看的一句话。
+    /// 查一次连接，返回给用户看的一句话。
     fn probe(&mut self) -> Option<String> {
         let c = Config::load();
-        if !host::secret_is_set(SECRET) {
-            self.balance = None;
-            self.set_phase(Phase::NoKey, "未填 API Key");
-            return Some("还没填 API Key：设置 › 插件 › DeepSeek 补全 › API Key。".into());
-        }
+        let b = &c.backend;
         if !c.enabled {
             self.set_phase(Phase::Off, "已关闭");
             return Some("补全当前是关闭状态。".into());
         }
+        if !b.usable() {
+            self.set_phase(Phase::NoKey, "端点没填");
+            return Some("还没填端点：设置 › 插件 › AI 补全 › 自定义端点。".into());
+        }
+        if !b.key_ready() {
+            self.balance = None;
+            self.set_phase(Phase::NoKey, "没填 Key");
+            return Some(format!("还没填 {} 的 API Key：设置 › 插件 › AI 补全。", b.label));
+        }
 
-        let url = probe_url(&c.endpoint);
+        let (method, url, body) = b.probe_request();
         // 网络探测可能超过命令的 5 秒预算，开个任务续命。
-        let _task = host::begin_task("检查 DeepSeek 连接", false);
-        let mut req = HttpRequest::get(&url);
-        if is_deepseek(&c.endpoint) {
-            req = req.header("Authorization", "Bearer {{secret:api-key}}");
+        let _task = host::begin_task("检查 AI 补全连接", false);
+        let mut req = match &body {
+            Some(payload) => {
+                HttpRequest::post(&url, payload.clone()).header("Content-Type", "application/json")
+            }
+            None => HttpRequest::get(&url),
+        };
+        if method == "GET" {
+            req.method = "GET".into();
+        }
+        if b.needs_key() && host_is_trusted(&b.base, b.kind) {
+            req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", b.secret));
         }
         req.timeout_ms = Some(6000);
 
         match host::fetch(&req) {
-            Ok(r) if r.status == 200 => {
+            Ok(r) if (200..300).contains(&r.status) => {
                 self.balance = parse_balance(&r.text());
                 self.last_error = None;
                 let line = match &self.balance {
-                    Some(b) => format!("已连接 DeepSeek，余额 {b}"),
-                    None => "已连接 DeepSeek。".into(),
+                    Some(bal) => format!("已连接 {}，余额 {bal}", b.label),
+                    None => format!("已连接 {}（{}）。", b.label, b.model),
                 };
                 self.set_phase(Phase::Ok, line.clone());
                 Some(line)
             }
             Ok(r) => {
                 let text = r.text();
-                let msg = advice(Some(r.status), &text, &c.endpoint, &c.model, None);
+                let msg = advice(Some(r.status), &text, b.label, &b.model, None);
                 self.log_once(&format!(
                     "probe HTTP {}: {}",
                     r.status,
@@ -369,7 +532,7 @@ impl DeepSeekCompletion {
                 Some(msg)
             }
             Err(e) => {
-                let msg = advice(None, "", &c.endpoint, &c.model, Some(&e));
+                let msg = advice(None, "", b.label, &b.model, Some(&e));
                 self.log_once(&format!("probe: {e}"));
                 self.set_phase(Phase::Fail, msg.clone());
                 Some(msg)
@@ -378,12 +541,12 @@ impl DeepSeekCompletion {
     }
 }
 
-impl Plugin for DeepSeekCompletion {
+impl Plugin for AiCompletion {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         let c = Config::load();
         let phase = if !c.enabled {
             Phase::Off
-        } else if !host::secret_is_set(SECRET) {
+        } else if !c.backend.usable() || !c.backend.key_ready() {
             Phase::NoKey
         } else {
             Phase::Ready
@@ -393,7 +556,7 @@ impl Plugin for DeepSeekCompletion {
         self.render();
 
         // 启动后自动探一次连接：不在这里直接发请求，免得拖慢第一次补全。
-        if c.auto_check && c.enabled && host::secret_is_set(SECRET) {
+        if c.auto_check && c.enabled && c.backend.usable() && c.backend.key_ready() {
             let _ = host::schedule(PROBE_TIMER, 1200);
         }
         Ok(())
@@ -418,22 +581,44 @@ impl Plugin for DeepSeekCompletion {
                 let enabled = Config::load().enabled;
                 if enabled {
                     self.set_phase(Phase::Ready, "就绪");
-                    "已开启 DeepSeek 补全。".to_owned()
+                    "已开启 AI 补全。".to_owned()
                 } else {
                     self.set_phase(Phase::Off, "已关闭");
-                    "已关闭 DeepSeek 补全。".to_owned()
+                    "已关闭 AI 补全。".to_owned()
                 }
             }
             "check" => self.probe().unwrap_or_else(|| "检查失败。".into()),
+            "switch-provider" => {
+                let current = Config::load().backend.kind;
+                let next = if current == Kind::Qwen { "deepseek" } else { "qwen" };
+                storage::set("provider-override", next)?;
+                self.balance = None;
+                self.last_notice = None;
+                let c = Config::load();
+                self.set_phase(Phase::Ready, "就绪");
+                let hint = if c.backend.key_ready() {
+                    String::new()
+                } else {
+                    format!("（还没填 {} 的 Key）", c.backend.label)
+                };
+                format!("已切换到 {}（{}）{hint}。", c.backend.label, c.backend.model)
+            }
             "status" => {
                 let c = Config::load();
-                let key = if host::secret_is_set(SECRET) { "已填写" } else { "未填写" };
+                let b = &c.backend;
+                let key = if !b.needs_key() {
+                    "不需要".to_owned()
+                } else if host::secret_is_set(b.secret) {
+                    "已填写".to_owned()
+                } else {
+                    "未填写".to_owned()
+                };
                 let balance = self.balance.as_deref().unwrap_or("未知（点「检查连接与余额」）");
                 format!(
                     "{}｜模型 {}｜端点 {}｜Key {key}｜余额 {balance}｜本次会话补全 {} 次",
                     self.status_line(&c),
-                    c.model,
-                    c.endpoint,
+                    b.model,
+                    b.base,
                     self.calls
                 )
             }
@@ -449,19 +634,25 @@ impl Plugin for DeepSeekCompletion {
     }
 }
 
-impl Providers for DeepSeekCompletion {
+impl Providers for AiCompletion {
     fn inline_completion(&mut self, doc: &Document, at: Position) -> Option<InlineSuggestion> {
         let c = Config::load();
+        let b = &c.backend;
         if !c.enabled {
             self.set_phase(Phase::Off, "已关闭");
             return None;
         }
-        if !host::secret_is_set(SECRET) {
-            self.set_phase(Phase::NoKey, "未填 API Key");
-            self.notice_once(
-                "还没有填 DeepSeek API Key：设置 › 插件 › DeepSeek 补全 › API Key，粘贴 sk- 开头的 Key。"
-                    .into(),
-            );
+        if !b.usable() {
+            self.set_phase(Phase::NoKey, "端点没填");
+            self.notice_once("还没填端点：设置 › 插件 › AI 补全 › 自定义端点。".into());
+            return None;
+        }
+        if !b.key_ready() {
+            self.set_phase(Phase::NoKey, "没填 Key");
+            self.notice_once(format!(
+                "还没有填 {} 的 API Key：设置 › 插件 › AI 补全，粘贴 Key 后即可使用。",
+                b.label
+            ));
             return None;
         }
         // 纯文本、Markdown 里补全多半是噪音。
@@ -469,14 +660,13 @@ impl Providers for DeepSeekCompletion {
             self.set_phase(Phase::Ready, "就绪 · 当前文件类型跳过补全");
             return None;
         }
-        let body = request_body(doc, at, &c)?;
+        let (url, body) = request_body(doc, at, &c)?;
 
         self.set_phase(Phase::Working, "正在请求…");
 
-        let mut req = HttpRequest::post(&format!("{}/completions", c.endpoint.trim_end_matches('/')), body)
-            .header("Content-Type", "application/json");
-        if is_deepseek(&c.endpoint) {
-            req = req.header("Authorization", "Bearer {{secret:api-key}}");
+        let mut req = HttpRequest::post(&url, body).header("Content-Type", "application/json");
+        if b.needs_key() && host_is_trusted(&b.base, b.kind) {
+            req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", b.secret));
         }
         req.timeout_ms = Some(TIMEOUT_MS);
 
@@ -502,14 +692,14 @@ impl Providers for DeepSeekCompletion {
             Ok(r) => {
                 let text = r.text();
                 self.log_once(&format!("HTTP {}: {}", r.status, text.chars().take(300).collect::<String>()));
-                let msg = advice(Some(r.status), &text, &c.endpoint, &c.model, None);
+                let msg = advice(Some(r.status), &text, b.label, &b.model, None);
                 self.set_phase(Phase::Fail, msg.clone());
                 self.notice_once(msg);
                 None
             }
             Err(e) => {
                 self.log_once(&format!("{e}"));
-                let msg = advice(None, "", &c.endpoint, &c.model, Some(&e));
+                let msg = advice(None, "", b.label, &b.model, Some(&e));
                 self.set_phase(Phase::Fail, msg.clone());
                 self.notice_once(msg);
                 None
@@ -518,7 +708,7 @@ impl Providers for DeepSeekCompletion {
     }
 }
 
-register_plugin!(DeepSeekCompletion, providers);
+register_plugin!(AiCompletion, providers);
 
 #[cfg(test)]
 mod tests {
@@ -528,10 +718,41 @@ mod tests {
         Document { path: "/p/a.cpp".into(), language: "cpp".into(), version: 1, text: text.into() }
     }
 
-    fn cfg() -> Config {
+    fn backend(kind: Kind) -> Backend {
+        match kind {
+            Kind::DeepSeek => Backend {
+                kind,
+                label: "DeepSeek",
+                base: DEEPSEEK_BASE.into(),
+                model: DEEPSEEK_MODEL.into(),
+                secret: DEEPSEEK_SECRET,
+                proto: Proto::Fields,
+                send_key: true,
+            },
+            Kind::Qwen => Backend {
+                kind,
+                label: "通义千问",
+                base: QWEN_BASE.into(),
+                model: QWEN_MODEL.into(),
+                secret: QWEN_SECRET,
+                proto: Proto::FimTokens,
+                send_key: true,
+            },
+            Kind::Custom => Backend {
+                kind,
+                label: "自定义",
+                base: "http://localhost:11434/v1".into(),
+                model: "qwen2.5-coder:7b".into(),
+                secret: CUSTOM_SECRET,
+                proto: Proto::Fields,
+                send_key: false,
+            },
+        }
+    }
+
+    fn cfg(kind: Kind) -> Config {
         Config {
-            endpoint: DEFAULT_ENDPOINT.into(),
-            model: DEFAULT_MODEL.into(),
+            backend: backend(kind),
             max_tokens: DEFAULT_MAX_TOKENS,
             context: DEFAULT_CONTEXT,
             stop_blank: true,
@@ -542,73 +763,87 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_is_normalized_to_the_beta_fim_path() {
-        for input in [
-            "https://api.deepseek.com",
-            "https://api.deepseek.com/",
-            "https://api.deepseek.com/v1",
-            "https://api.deepseek.com/beta",
-            "https://api.deepseek.com/beta/",
-            " https://api.deepseek.com/beta/completions ",
-        ] {
-            assert_eq!(normalize_endpoint(input), "https://api.deepseek.com/beta", "{input}");
-        }
-        // 别的后端原样保留，只去掉尾斜杠和 /completions。
-        assert_eq!(normalize_endpoint("http://localhost:8000/v1/"), "http://localhost:8000/v1");
-        assert_eq!(normalize_endpoint("http://localhost:8000/v1/completions"), "http://localhost:8000/v1");
+    fn endpoint_is_normalized_without_touching_the_path() {
+        assert_eq!(normalize_endpoint("https://api.deepseek.com/beta/"), "https://api.deepseek.com/beta");
+        assert_eq!(normalize_endpoint("https://api.deepseek.com/beta/completions"), "https://api.deepseek.com/beta");
+        assert_eq!(normalize_endpoint(" http://localhost:8000/v1/ "), "http://localhost:8000/v1");
+        // 千问的路径里本来就有 compatible-mode，别被削掉。
+        assert_eq!(normalize_endpoint(QWEN_BASE), QWEN_BASE);
     }
 
     #[test]
     fn the_key_never_leaves_for_a_look_alike_host() {
-        assert!(is_deepseek("https://api.deepseek.com/beta"));
-        assert!(is_deepseek("https://api.deepseek.com:443"));
+        assert!(host_is_trusted(DEEPSEEK_BASE, Kind::DeepSeek));
+        assert!(host_is_trusted("https://api.deepseek.com:443/beta", Kind::DeepSeek));
+        assert!(host_is_trusted(QWEN_BASE, Kind::Qwen));
+        assert!(host_is_trusted("https://ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", Kind::Qwen));
         for other in [
             "https://api.deepseek.com@evil.example/beta",
             "https://api.deepseek.com.evil.example",
             "http://api.deepseek.com",
-            "https://api.deepseek.com.cn",
-            "https://localhost:8000/v1",
+            "https://aliyuncs.com.evil.example",
         ] {
-            assert!(!is_deepseek(other), "{other}");
+            assert!(!host_is_trusted(other, Kind::DeepSeek), "{other}");
+            assert!(!host_is_trusted(other, Kind::Qwen), "{other}");
         }
+        // 本地服务走 http，不带 Key，也要能连。
+        assert!(host_is_trusted("http://localhost:11434/v1", Kind::Custom));
+        assert!(host_is_trusted("http://127.0.0.1:8000/v1", Kind::Custom));
+        assert!(!host_is_trusted("http://localhost:11434/v1", Kind::DeepSeek));
+        // 明文 HTTP 的外部主机不放行 Key。
+        assert!(!host_is_trusted("http://example.com/v1", Kind::Custom));
     }
 
     #[test]
-    fn the_probe_goes_to_the_balance_endpoint_only_for_deepseek() {
-        assert_eq!(probe_url("https://api.deepseek.com/beta"), "https://api.deepseek.com/user/balance");
-        assert_eq!(probe_url("http://localhost:8000/v1"), "http://localhost:8000/v1/models");
-        assert_eq!(
-            parse_balance(r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"42.00"}]}"#)
-                .as_deref(),
-            Some("CNY 42.00")
-        );
-        assert_eq!(parse_balance(r#"{"error":"nope"}"#), None);
-    }
-
-    #[test]
-    fn asks_at_the_end_of_a_line_only() {
-        let body = request_body(&doc("int main() {\n    return 0;\n"), Position::new(1, 13), &cfg()).unwrap();
+    fn deepseek_sends_prompt_and_suffix_as_fields() {
+        let c = cfg(Kind::DeepSeek);
+        let (url, body) = request_body(&doc("int main() {\n    return 0;\n"), Position::new(1, 13), &c).unwrap();
+        assert_eq!(url, "https://api.deepseek.com/beta/completions");
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["model"], DEFAULT_MODEL);
         assert_eq!(v["prompt"], "int main() {\n    return 0;");
         assert_eq!(v["suffix"], "\n");
         assert_eq!(v["max_tokens"], DEFAULT_MAX_TOKENS);
         assert_eq!(v["stop"][0], "\n\n");
+    }
 
-        // 光标后只剩闭合符号：可以补。
-        assert!(request_body(&doc("f(a"), Position::new(0, 3), &cfg()).is_some());
+    #[test]
+    fn qwen_wraps_the_context_in_fim_tokens() {
+        let c = cfg(Kind::Qwen);
+        let (url, body) = request_body(&doc("def f(x):\n    return x\n"), Position::new(1, 13), &c).unwrap();
+        assert_eq!(url, "https://dashscope.aliyuncs.com/compatible-mode/v1/completions");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prompt"], "<|fim_prefix|>def f(x):\n    return x<|fim_suffix|>\n<|fim_middle|>");
+        assert!(v.get("suffix").is_none(), "qwen has no suffix field");
+        // 特殊 token 要进 stop，否则模型会把模板补出来。
+        let stop = v["stop"].as_array().unwrap();
+        assert!(stop.iter().any(|s| s == "<|fim_middle|>"), "{stop:?}");
+    }
+
+    #[test]
+    fn custom_backend_uses_its_own_endpoint() {
+        let c = cfg(Kind::Custom);
+        let (url, body) = request_body(&doc("let x = 1\n"), Position::new(0, 9), &c).unwrap();
+        assert_eq!(url, "http://localhost:11434/v1/completions");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["model"], "qwen2.5-coder:7b");
+    }
+
+    #[test]
+    fn asks_at_the_end_of_a_line_only() {
+        let c = cfg(Kind::DeepSeek);
+        assert!(request_body(&doc("f(a"), Position::new(0, 3), &c).is_some());
         // 标识符中间：不补。
-        assert!(request_body(&doc("let total = sum + 1;"), Position::new(0, 11), &cfg()).is_none());
+        assert!(request_body(&doc("let total = sum + 1;"), Position::new(0, 11), &c).is_none());
         // 行中间有代码：不补。
-        assert!(request_body(&doc("if (x) return y;"), Position::new(0, 7), &cfg()).is_none());
+        assert!(request_body(&doc("if (x) return y;"), Position::new(0, 7), &c).is_none());
     }
 
     #[test]
     fn settings_change_the_request_shape() {
-        let mut c = cfg();
+        let mut c = cfg(Kind::DeepSeek);
         c.stop_blank = false;
         c.max_tokens = 32;
-        let body = request_body(&doc("x = 1\n"), Position::new(0, 5), &c).unwrap();
+        let (_, body) = request_body(&doc("x = 1\n"), Position::new(0, 5), &c).unwrap();
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["max_tokens"], 32);
         assert!(v.get("stop").is_none(), "stop is omitted when the setting is off");
@@ -617,8 +852,9 @@ mod tests {
     #[test]
     fn context_is_capped_on_char_boundaries() {
         let long = "中".repeat(DEFAULT_CONTEXT + 50);
-        let body = request_body(&doc(&format!("{long}\n")), Position::new(0, (DEFAULT_CONTEXT + 50) as u32), &cfg())
-            .unwrap();
+        let c = cfg(Kind::DeepSeek);
+        let (_, body) =
+            request_body(&doc(&format!("{long}\n")), Position::new(0, (DEFAULT_CONTEXT + 50) as u32), &c).unwrap();
         let v: Value = serde_json::from_str(&body).unwrap();
         let prompt = v["prompt"].as_str().unwrap();
         assert_eq!(prompt.chars().count(), DEFAULT_CONTEXT);
@@ -632,21 +868,41 @@ mod tests {
         assert_eq!(suggestion(r#"{"choices":[{"text":"   "}]}"#), None, "blank");
         assert_eq!(suggestion(r#"{"error":{"message":"nope"}}"#), None, "no choices");
         assert_eq!(suggestion("not json"), None);
+        // 千问把模板尾巴吐出来了，截断掉。
+        assert_eq!(suggestion(r#"{"choices":[{"text":"return x<|fim_pad|>garbage"}]}"#).unwrap(), "return x");
+    }
+
+    #[test]
+    fn balance_is_only_for_deepseek() {
+        assert_eq!(
+            parse_balance(r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"42.00"}]}"#)
+                .as_deref(),
+            Some("CNY 42.00")
+        );
+        assert_eq!(parse_balance(r#"{"object":"list","data":[]}"#), None);
+    }
+
+    #[test]
+    fn probe_uses_the_right_endpoint_per_backend() {
+        assert_eq!(backend(Kind::DeepSeek).probe_request().1, "https://api.deepseek.com/user/balance");
+        let (method, url, body) = backend(Kind::Qwen).probe_request();
+        assert_eq!(
+            (method.as_str(), url.as_str()),
+            ("POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/completions")
+        );
+        assert!(body.unwrap().contains("<|fim_prefix|>"));
+        let (method, url, _) = backend(Kind::Custom).probe_request();
+        assert_eq!((method.as_str(), url.as_str()), ("GET", "http://localhost:11434/v1/models"));
     }
 
     #[test]
     fn failures_say_why_and_what_to_do() {
-        assert!(advice(Some(401), "", "e", "m", None).contains("API Key"));
-        assert!(advice(Some(402), "", "e", "m", None).contains("余额"));
+        assert!(advice(Some(401), "", "通义千问", "m", None).contains("API Key"));
+        assert!(advice(Some(402), "", "DeepSeek", "m", None).contains("余额"));
+        assert!(advice(Some(404), "", "自定义", "m", None).contains("端点"));
         assert!(advice(Some(429), "", "e", "m", None).contains("限流"));
-        assert!(advice(Some(503), "", "e", "m", None).contains("繁忙"));
-        let denied = advice(
-            None,
-            "",
-            "https://api.deepseek.com/beta",
-            "m",
-            Some(&Error::Denied("net:api.deepseek.com".into())),
-        );
+        assert!(advice(Some(503), "", "DeepSeek", "m", None).contains("繁忙"));
+        let denied = advice(None, "", "e", "m", Some(&Error::Denied("net:api.deepseek.com".into())));
         assert!(denied.contains("设置 › 插件"), "{denied}");
         let timeout = advice(None, "", "e", "m", Some(&Error::Failed("operation timed out".into())));
         assert!(timeout.contains("超时"), "{timeout}");

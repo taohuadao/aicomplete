@@ -1,35 +1,74 @@
 {
   "properties": {
+    "provider": {
+      "type": "string",
+      "title": "服务商",
+      "description": "切换后模型和端点会跟着用各自的默认值。",
+      "presentation": "segmented",
+      "enum": ["deepseek", "qwen", "custom"],
+      "enumOptions": [
+        { "value": "deepseek", "label": "DeepSeek", "description": "FIM 原生接口，最省事" },
+        { "value": "qwen", "label": "通义千问", "description": "百炼 Completions 接口，模型名要带 coder" },
+        { "value": "custom", "label": "自定义", "description": "任何 OpenAI 兼容的 /v1/completions" }
+      ],
+      "default": "deepseek"
+    },
+    "modelDeepSeek": {
+      "type": "string",
+      "title": "DeepSeek 模型",
+      "presentation": "select",
+      "enum": ["deepseek-chat", "deepseek-reasoner"],
+      "default": "deepseek-chat",
+      "when": { "key": "provider", "equals": "deepseek" }
+    },
+    "modelQwen": {
+      "type": "string",
+      "title": "通义千问模型",
+      "description": "Completions 接口只支持 coder 系列；qwen3-coder 那些新模型走的是 chat 接口，这里用不了。",
+      "presentation": "select",
+      "enum": [
+        "qwen2.5-coder-32b-instruct",
+        "qwen2.5-coder-14b-instruct",
+        "qwen2.5-coder-7b-instruct",
+        "qwen2.5-coder-3b-instruct",
+        "qwen-coder-turbo"
+      ],
+      "default": "qwen2.5-coder-32b-instruct",
+      "when": { "key": "provider", "equals": "qwen" }
+    },
+    "endpointQwen": {
+      "type": "string",
+      "title": "千问端点",
+      "description": "默认用北京地域的公共端点。如果你的 Key 属于专属业务空间，填自己的 {WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1。",
+      "default": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "when": { "key": "provider", "equals": "qwen" }
+    },
+    "modelCustom": {
+      "type": "string",
+      "title": "自定义模型名",
+      "description": "原样发给端点，例如 qwen2.5-coder:7b、codellama:7b。",
+      "default": "",
+      "when": { "key": "provider", "equals": "custom" }
+    },
+    "endpointCustom": {
+      "type": "string",
+      "title": "自定义端点",
+      "description": "OpenAI 兼容的 /v1 地址，例如 http://localhost:11434/v1。",
+      "default": "",
+      "when": { "key": "provider", "equals": "custom" }
+    },
+    "customUseKey": {
+      "type": "boolean",
+      "title": "自定义端点也发送 Key",
+      "description": "只有当你确认这个端点可信时才打开。本地服务通常不需要。",
+      "default": false,
+      "when": { "key": "provider", "equals": "custom" }
+    },
     "enabled": {
       "type": "boolean",
       "title": "启用内联补全",
       "description": "关掉后不再发请求。状态栏菜单和 Ctrl+Alt+D 也能临时切换。",
       "default": true
-    },
-    "model": {
-      "type": "string",
-      "title": "模型",
-      "presentation": "radio",
-      "enum": ["deepseek-chat", "deepseek-reasoner"],
-      "enumOptions": [
-        {
-          "value": "deepseek-chat",
-          "label": "deepseek-chat",
-          "description": "推荐。延迟低，FIM 补全用它就够了。"
-        },
-        {
-          "value": "deepseek-reasoner",
-          "label": "deepseek-reasoner",
-          "description": "带推理，慢很多，补全场景基本用不上。"
-        }
-      ],
-      "default": "deepseek-chat"
-    },
-    "endpoint": {
-      "type": "string",
-      "title": "FIM 端点",
-      "description": "默认 https://api.deepseek.com/beta。也可以填任意 OpenAI 兼容的 /v1/completions（本地 vLLM、Ollama），此时不会带 Key。",
-      "default": "https://api.deepseek.com/beta"
     },
     "maxTokens": {
       "type": "integer",
@@ -66,7 +105,7 @@
     "autoCheck": {
       "type": "boolean",
       "title": "启动时检查连接",
-      "description": "IDE 启动后自动查一次余额，状态栏据此显示连接情况。",
+      "description": "IDE 启动后自动探一次，状态栏据此显示连接情况。",
       "default": true
     }
   }

@@ -1,10 +1,22 @@
-# DeepSeek 补全（OpenIDEA 插件）
+# AI 补全（OpenIDEA 插件）
 
-在 [OpenIDEA](https://openidea.sh) 里用 **DeepSeek** 做内联代码补全：光标停下的地方出灰色幽灵文本，`Tab` 接受，继续打字就消失。
+在 [OpenIDEA](https://openidea.sh) 里用大模型做内联代码补全：光标停下的地方出灰色幽灵文本，`Tab` 接受，继续打字就消失。
 
-底层走 DeepSeek 的 FIM（fill-in-the-middle）接口 `POST /beta/completions`：光标前的代码当 `prompt`，光标后的当 `suffix`，模型只补中间缺的那一段。不需要写提示词，延迟也比 chat 接口低得多。
+走的是各家自己的 **FIM（fill-in-the-middle）** 接口：光标前的代码当前缀、光标后的当后缀，模型只补中间缺的那一段。不需要写提示词，延迟也比 chat 接口低得多。
+
+| 服务商 | 端点 | 备注 |
+| --- | --- | --- |
+| **DeepSeek** | `POST https://api.deepseek.com/beta/completions` | `prompt` / `suffix` 分两个字段，最省事 |
+| **通义千问（百炼）** | `POST https://dashscope.aliyuncs.com/compatible-mode/v1/completions` | prompt 要拼成 `<\|fim_prefix\|>…<\|fim_suffix\|>…<\|fim_middle\|>` |
+| **自定义** | `POST {你的端点}/completions` | 任何 OpenAI 兼容服务：vLLM、Ollama、LM Studio… |
 
 > **需要 OpenIDEA 0.1.58 或更新**（插件 API 1.21）。组件按 1.21 的 SDK 构建，比宿主新的组件会被直接拒绝。
+
+## 千问的两个坑（先看这个）
+
+1. **只能用 coder 系列**：`qwen2.5-coder-0.5b/1.5b/3b/7b/14b/32b-instruct`、`qwen-coder-turbo`。
+   `qwen3-coder-plus` / `qwen3-coder-flash` 这些新模型走的是 chat 接口，**不支持 Completions 接口**，填了会 422。
+2. **只在北京地域开放**：要用华北2（北京）的 API Key。用别的地域的 Key 会 401/403。
 
 ## 安装
 
@@ -31,94 +43,104 @@ cd D:/ioi/plug/aicomplete
 
 > 这台机器没装 VS Build Tools，所以 `rust-toolchain.toml` 把宿主工具链锁成 `stable-x86_64-pc-windows-gnu`（用 PATH 里的 gcc 编译构建脚本），插件本身编到 `wasm32-wasip2`，与宿主工具链无关。
 > `crates.io` 直连不通，`.cargo/config.toml` 已把源换成 rsproxy 镜像。
-> 想用官方 CLI 校验/链接：`cargo install --locked --git https://github.com/l0ng-ai/openidea ide-host --bin openidea-plugin`，
-> 之后 `openidea-plugin check`、`openidea-plugin link`。
 
 ### 3. 让 IDE 认识它
-
-**方式 A：链接（开发用，改完自动重载）**
 
 ```bash
 openidea-plugin link            # 在当前文件夹执行
 ```
 
-然后在 OpenIDEA 里 **设置 › 插件**，在「为开发而链接」里找到 **DeepSeek 补全** → 查看权限 → 允许。
+然后在 OpenIDEA 里 **设置 › 插件**，在「为开发而链接」里找到 **AI 补全** → 查看权限 → 允许。
 
-**方式 B：放进项目插件目录**
+也可以把整个 `aicomplete` 文件夹复制到项目的 `.openidea/plugins/` 下（项目需受信任）。
 
-把整个 `aicomplete` 文件夹复制到项目的 `.openidea/plugins/` 下（项目需要是受信任项目），IDE 会自动加载。
+### 4. 填 Key
 
-### 4. 填 API Key
+**设置 › 插件 › AI 补全** 里有三个 Key 字段，只填你实际用的那个：
 
-**设置 › 插件 › DeepSeek 补全 › API Key**，粘贴 `sk-` 开头的 Key（[这里创建](https://platform.deepseek.com/api_keys)）。
+| 字段 | 去哪拿 |
+| --- | --- |
+| DeepSeek API Key | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) |
+| 通义千问 API Key（百炼） | [bailian.console.aliyun.com](https://bailian.console.aliyun.com)（记得选**北京**地域） |
+| 自定义端点 API Key | 只有打开「自定义端点也发送 Key」才用得到 |
 
-Key 存在系统钥匙串里，插件代码读不到明文，并且只会发给 `api.deepseek.com`。
+Key 存在系统钥匙串里，插件代码读不到明文，并且只发给对应确认过的主机。
 
 > ⚠️ 如果装过官方的 **AI Completion**（Ollama/OpenAI 那个），请先禁用它：两个插件都会往光标处塞建议，会打架。
 
-## 用法
+## 切换服务商
 
-打开任意文件，正常写代码即可。停下来约半秒，光标处出现灰色建议：
+**方式 A**：状态栏菜单 →「切换服务商（DeepSeek ⇄ 千问）」，一键切，立刻生效。
+**方式 B**：设置页顶部的「服务商」分段按钮，三选一（DeepSeek / 通义千问 / 自定义）。
 
-| 操作 | 说明 |
-| --- | --- |
-| `Tab` | 接受整条建议 |
-| 继续打字 | 建议消失，请求被取消 |
-| `Ctrl+Alt+D` | 开关补全（`Meta+Alt+D` on macOS） |
+切到哪个，就用哪个的模型和 Key；模型名、端点可以在设置页里各自微调。
 
 ## 状态栏
 
-右下角有个 DeepSeek 图标，文字会跟着工作状态变：
+右下角有个图标，文字跟着工作状态变：
 
 | 显示 | 含义 |
 | --- | --- |
-| （只有图标） | 就绪，等着下一次输入 |
-| `…` | 正在向 DeepSeek 请求补全 |
-| `✓` | 最近一次成功（tooltip 里有连接方式和本次会话补全次数） |
-| `✕` | 刚失败，tooltip 里是原因 |
-| `!` | 还没填 API Key |
+| （只有图标） | 就绪 |
+| `…` | 正在请求补全 |
+| `✓` | 最近一次成功（tooltip 里有会话内补全次数） |
+| `✕` | 刚失败，tooltip 是原因 |
+| `!` | Key 没填或端点没配 |
 | `off` | 已关闭 |
 
 点图标弹菜单：
 
-- **DeepSeek 补全 · deepseek-chat** ／ 当前的连接状态（连上后显示余额）
+- **AI 补全 · DeepSeek / deepseek-chat** ／ 当前连接状态（DeepSeek 连上后显示余额）
 - **关闭补全 / 开启补全** —— 等价于 `Ctrl+Alt+D`
-- **检查连接与余额** —— 请求 `/user/balance`，同时验证 Key 是否有效
-- **查看状态详情** —— 一次性列出模型、端点、Key、余额、补全次数
-- **打开设置…** —— 跳到设置页
+- **检查连接与余额** —— DeepSeek 查 `/user/balance`；千问发一个 1 token 的补全探针；自定义端点查 `/models`
+- **切换服务商** —— DeepSeek ⇄ 千问
+- **查看状态详情** / **打开设置…**
 
-IDE 启动后会自动查一次连接（可在设置里关掉），所以 `✓` 和余额在你还没写代码时就已经是准的。
+IDE 启动后会延迟 1.2 秒自动探一次连接（可在设置里关掉）。
 
 ## 设置页
 
-**设置 › 插件 › DeepSeek 补全**，或在状态栏菜单点「打开设置…」：
-
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
+| 服务商 | DeepSeek | segmented 三选一 |
+| DeepSeek 模型 / 千问模型 | `deepseek-chat` / `qwen2.5-coder-32b-instruct` | 只显示当前服务商的那一项 |
+| 千问端点 | 公共端点 | 专属业务空间可换成 `{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` |
+| 自定义模型名 / 端点 / 发送 Key | 空 / 空 / 关 | 只在「自定义」时出现 |
 | 启用内联补全 | 开 | 总开关，与状态栏菜单的临时开关是「与」的关系 |
-| 模型 | `deepseek-chat` | 也可以选 `deepseek-reasoner`（慢，补全基本用不上） |
-| FIM 端点 | `https://api.deepseek.com/beta` | 也支持任何 OpenAI 兼容的 `/v1/completions`（本地 vLLM / Ollama），此时不带 Key |
-| 单次生成上限 | 128 token | 16–512 滑块，越大越容易一次补一长段 |
-| 光标前上下文 | 4000 字符 | 500–8000 滑块；光标后固定取三分之一 |
+| 单次生成上限 | 128 token | 16–512 滑块 |
+| 光标前上下文 | 4000 字符 | 500–8000 滑块；光标后取三分之一 |
 | 遇到空行停止 | 开 | 关掉后可能一次补出整个函数 |
-| 跳过纯文本与 Markdown | 开 | 这些文件里补全多是噪音，跳过省额度 |
-| 启动时检查连接 | 开 | IDE 启动后自动查一次余额 |
+| 跳过纯文本与 Markdown | 开 | 省额度 |
+| 启动时检查连接 | 开 | |
+
+## 自定义后端
+
+设置页选「自定义」，填端点（OpenAI 兼容的 `/v1` 地址）和模型名：
+
+```
+端点：http://localhost:11434/v1       模型：qwen2.5-coder:7b
+端点：http://127.0.0.1:8000/v1        模型：/models 里列出的模型名
+```
+
+- 本地回环地址走明文 HTTP，不需要 Key。
+- 外部主机第一次使用会被 `net:ask` 拦下来问一次（在命令里触发，比如点「检查连接」）。provider 里的请求没有窗口，不会弹窗问，所以**先点一次「检查连接」把授权做掉**。
+- 明文 HTTP 的外部主机永远不发 Key。
 
 ## 实现要点
 
 - **只在行尾请求**：光标后这一行只剩 `)]}>;,'"\`` 或空白时才发请求，避免在标识符中间瞎猜。
-- **上下文截断**：默认光标前 4000 字符、光标后 1333 字符（约 1–1.5K tokens），远低于 FIM 的 4K token 上限；按字符边界切，不会劈开中文。
+- **上下文截断**：默认光标前 4000 字符、光标后 1333 字符；按字符边界切，不会劈开中文。
 - **省额度**：`temperature = 0`、默认 `stop = ["\n\n"]`；用户一打字 IDE 就取消请求（`Error::Cancelled`），取消不算错误、不弹提示。
-- **失败只说一次**：401 / 402 / 429 / 超时 / 没权限，各给一句「为什么 + 怎么办」，同一原因不重复弹窗。
-- **能力最小化**：`storage` + `net:api.deepseek.com` + `secrets`，没有文件读写、没有进程执行。
-- **状态栏节流**：只有状态真的变了才重画，不会每次按键都去动 UI。
+- **千问特殊处理**：`stop` 里带上 `<|fim_pad|>` 等特殊 token，返回结果里出现这些 token 就截断，避免把模板补出来。
+- **失败只说一次**：401 / 402 / 403 / 404 / 422 / 429 / 超时 / 没权限，各给一句「为什么 + 怎么办」。
+- **能力最小化**：`storage` + 两个 `net:` 主机 + `secrets`，自定义端点走 `net:ask`（可选授权）。
 
 ## 目录
 
 ```
 aicomplete/
 ├── plugin.toml              清单：能力、命令、provider、状态栏、设置页
-├── settings.schema.json     设置页的 schema
+├── settings.schema.json     设置页 schema（含按服务商显示的 when 条件）
 ├── icons/status.svg         状态栏图标
 ├── Cargo.toml
 ├── .cargo/config.toml       crates 镜像
@@ -133,9 +155,10 @@ aicomplete/
 | 现象 | 原因 |
 | --- | --- |
 | 插件详情显示「不兼容 / 需要更新的 IDE」 | 组件 API 版本比 IDE 高，用对应 tag 的 SDK 重新构建 |
-| 状态栏一直 `!` | 没填 API Key |
-| 状态栏 `✕`，提示没网络权限 | 设置 › 插件 › 查看权限，允许访问 `api.deepseek.com` |
-| 一直不弹建议 | 跑一次「查看状态详情」；也确认没装其他 AI 补全插件 |
-| 提示 401 / 402 | Key 无效 / 余额不足 |
-| 建议质量差 | 试试调小「单次生成上限」，或在长函数里手动触发 |
+| 状态栏 `!` | 当前服务商的 Key 没填，或自定义端点为空 |
+| 千问 422 | 模型名不是 coder 系列，或用了不支持 Completions 的 qwen3-coder |
+| 千问 401/403 | Key 不是北京地域的 |
+| 状态栏 `✕`，提示没网络权限 | 设置 › 插件 › 查看权限，允许对应主机 |
+| 一直不弹建议 | 跑一次「查看状态详情」；确认没装其他 AI 补全插件 |
+| 自定义端点一直失败 | 先在「检查连接」里做一次 `net:ask` 授权 |
 | 插件显示「失败」 | 详情里有原因，日志在 帮助 › 在资源管理器中显示日志 |
