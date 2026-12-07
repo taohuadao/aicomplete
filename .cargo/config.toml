@@ -1,0 +1,9 @@
+# crates.io 直连不通，走 rsproxy 镜像（字节跳动）。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true

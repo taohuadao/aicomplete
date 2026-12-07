@@ -1,0 +1,58 @@
+id = "ioi.deepseek-completion"
+name = "DeepSeek 补全"
+version = "0.1.0"
+description = """
+用 DeepSeek 的 FIM 接口（`/beta/completions`）在光标处生成内联补全：光标前的代码作为 `prompt`，光标后的作为 `suffix`，模型只补中间缺的那一段，不需要写提示词。
+
+- 只在行尾或光标后只剩闭合符号时请求，不在标识符中间乱猜。
+- 用户继续输入时请求立即取消，不浪费额度。
+- API Key 存在系统钥匙串里，插件代码读不到明文，且只发送给 `api.deepseek.com`。
+"""
+authors = ["ioi"]
+license = "MIT"
+categories = ["ai", "tools"]
+engines.openidea = "^1.0"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["storage", "net:api.deepseek.com", "secrets"]
+
+[[contributes.providers]]
+kinds = ["inline-completion"]
+languages = ["*"]
+
+[[contributes.secrets]]
+name = "api-key"
+label = "DeepSeek API Key"
+description = "在 platform.deepseek.com/api_keys 创建，sk- 开头。只发送给 api.deepseek.com。"
+
+[[contributes.commands]]
+id = "toggle"
+title = "DeepSeek 补全：开启 / 关闭"
+category = "DeepSeek 补全"
+
+[[contributes.keymaps]]
+command = "toggle"
+key = "Ctrl+Alt+D"
+mac = "Meta+Alt+D"
+
+[[contributes.commands]]
+id = "status"
+title = "DeepSeek 补全：查看状态"
+category = "DeepSeek 补全"
+
+[[contributes.commands]]
+id = "set-model"
+title = "DeepSeek 补全：设置模型"
+category = "DeepSeek 补全"
+
+[[contributes.commands]]
+id = "set-endpoint"
+title = "DeepSeek 补全：设置端点 URL"
+category = "DeepSeek 补全"
+
+[[contributes.commands]]
+id = "reset"
+title = "DeepSeek 补全：恢复默认设置"
+category = "DeepSeek 补全"

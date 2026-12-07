@@ -1,0 +1,5 @@
+# 这台机器没有装 VS Build Tools，用 GNU 工具链（gcc 已在 PATH 里）做宿主侧的
+# 构建脚本编译；插件本身编译到 wasm32-wasip2，与宿主工具链无关。
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+targets = ["wasm32-wasip2"]
